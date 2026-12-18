@@ -258,6 +258,220 @@ def _missing_openai_dependency_message(exc: Exception) -> str:
     )
 
 
+class OpenAICompatibleProvider:
+    """Zero-dependency provider for any OpenAI-compatible Chat Completions endpoint
+    (e.g. vLLM, llama.cpp server, Ollama, LM Studio, or local NPU servers)."""
+
+    supports_images = True
+
+    def __init__(
+        self,
+        *,
+        model: str,
+        base_url: str | None = None,
+        api_key: str | None = None,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        max_retries: int = 2,
+        retry_backoff_s: float = 1.0,
+        timeout_s: int = 300,
+        parallel_tool_calls: bool | None = None,
+        tool_choice: str = "auto",
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
+        self.model = model
+        resolved_base = (
+            base_url
+            or os.environ.get("OPENAI_COMPATIBLE_BASE_URL")
+            or os.environ.get("OPENAI_BASE_URL")
+            or "http://127.0.0.1:8000/v1"
+        ).strip()
+        self.base_url = resolved_base.rstrip("/")
+        self.api_key = (
+            api_key
+            if api_key is not None
+            else os.environ.get("OPENAI_COMPATIBLE_API_KEY", "")
+        )
+        self.temperature = temperature
+        self.max_tokens = max_tokens
+        self.max_retries = max(0, int(max_retries))
+        self.retry_backoff_s = float(retry_backoff_s)
+        self.timeout_s = int(timeout_s)
+        self.parallel_tool_calls = (
+            bool(parallel_tool_calls) if parallel_tool_calls is not None else None
+        )
+        self.tool_choice = str(tool_choice or "auto").strip()
+        self.extra_headers = dict(extra_headers or {})
+
+    def _endpoint_url(self) -> str:
+        if self.base_url.endswith("/chat/completions"):
+            return self.base_url
+        if self.base_url.endswith("/v1"):
+            return f"{self.base_url}/chat/completions"
+        return f"{self.base_url}/v1/chat/completions"
+
+    def _headers(self) -> dict[str, str]:
+        headers = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        headers.update(self.extra_headers)
+        return headers
+
+    def _post_payload(self, payload: dict[str, Any]) -> dict[str, Any]:
+        request = urllib.request.Request(
+            self._endpoint_url(),
+            method="POST",
+            data=json.dumps(payload).encode("utf-8"),
+            headers=self._headers(),
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=float(self.timeout_s)) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode("utf-8", errors="replace")
+            raise RuntimeError(f"HTTP {exc.code}: {body}") from exc
+        except urllib.error.URLError as exc:
+            raise RuntimeError(f"Request failed: {exc}") from exc
+        if isinstance(data, dict):
+            return data
+        raise RuntimeError(
+            "Provider error: non-dict JSON payload from OpenAI-compatible endpoint"
+        )
+
+    def _build_messages(
+        self,
+        *,
+        state_text: str,
+        instructions: str,
+        state_image: dict[str, Any] | None,
+        conversation: list[dict[str, Any]] | None,
+    ) -> list[dict[str, Any]]:
+        if conversation is not None:
+            return list(conversation)
+        if state_image:
+            content: list[dict[str, Any]] = []
+            if state_text:
+                content.append({"type": "text", "text": state_text})
+            data_url = state_image.get("data_url")
+            if not data_url:
+                mime = state_image.get("mime_type", "image/png")
+                data = state_image.get("data_base64")
+                if data:
+                    data_url = f"data:{mime};base64,{data}"
+            if data_url:
+                content.append({"type": "image_url", "image_url": {"url": data_url}})
+            return [
+                {"role": "system", "content": instructions},
+                {"role": "user", "content": content or state_text},
+            ]
+        return [
+            {"role": "system", "content": instructions},
+            {"role": "user", "content": state_text},
+        ]
+
+    def _prompt_fallback_messages(
+        self,
+        messages: list[dict[str, Any]],
+        tool_schemas: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        tool_guide = (
+            "AVAILABLE TOOLS:\n"
+            f"{json.dumps(tool_schemas, indent=2)}\n\n"
+            'Respond ONLY with a valid JSON tool call object: {"name": "<tool_name>", "arguments": {...}}'
+        )
+        patched = [dict(m) for m in messages]
+        if patched and patched[0].get("role") == "system":
+            sys_text = _render_message_content(patched[0].get("content"))
+            patched[0]["content"] = f"{sys_text}\n\n{tool_guide}" if sys_text else tool_guide
+        else:
+            patched.insert(0, {"role": "system", "content": tool_guide})
+        return patched
+
+    def next_tool_calls(
+        self,
+        *,
+        state_text: str,
+        tool_schemas: list[dict[str, Any]],
+        instructions: str,
+        state_image: dict[str, Any] | None = None,
+        conversation: list[dict[str, Any]] | None = None,
+    ) -> ProviderResult:
+        messages = self._build_messages(
+            state_text=state_text,
+            instructions=instructions,
+            state_image=state_image,
+            conversation=conversation,
+        )
+        tools = _tool_schemas_to_openai_chat(tool_schemas)
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "messages": messages,
+        }
+        if tools:
+            payload["tools"] = tools
+            if self.tool_choice:
+                payload["tool_choice"] = self.tool_choice
+        if self.parallel_tool_calls is not None:
+            payload["parallel_tool_calls"] = self.parallel_tool_calls
+        if self.temperature is not None:
+            payload["temperature"] = self.temperature
+        if self.max_tokens is not None:
+            payload["max_tokens"] = self.max_tokens
+
+        attempt = 0
+        fallback_tried = False
+        data: dict[str, Any]
+        while True:
+            try:
+                data = self._post_payload(payload)
+                break
+            except Exception as exc:
+                msg = str(exc)
+                # Some local OpenAI-compatible servers reject `tools` or `tool_choice` with HTTP 400/422.
+                if (
+                    not fallback_tried
+                    and ("HTTP 400" in msg or "HTTP 422" in msg)
+                    and ("tools" in payload or "tool_choice" in payload)
+                ):
+                    fallback_tried = True
+                    payload = {
+                        "model": self.model,
+                        "messages": self._prompt_fallback_messages(
+                            messages, tool_schemas
+                        ),
+                    }
+                    if self.temperature is not None:
+                        payload["temperature"] = self.temperature
+                    if self.max_tokens is not None:
+                        payload["max_tokens"] = self.max_tokens
+                    continue
+                attempt += 1
+                if attempt > self.max_retries:
+                    return ProviderResult([], raw=None, error=f"Provider error: {exc}")
+                time.sleep(self.retry_backoff_s * (2 ** (attempt - 1)))
+
+        usage = _normalize_usage(data.get("usage"))
+        cost = _extract_cost(usage, data)
+        choices = data.get("choices", [])
+        if not choices:
+            return ProviderResult(
+                [], raw=data, error="No choices returned.", usage=usage, cost=cost
+            )
+        message = choices[0].get("message", {}) if isinstance(choices[0], dict) else {}
+        tool_calls = _normalize_tool_calls(message.get("tool_calls"))
+        if not tool_calls:
+            tool_calls = _normalize_tool_calls(message.get("content"))
+        if not tool_calls:
+            return ProviderResult(
+                [],
+                raw=data,
+                error="No tool calls returned by OpenAI-compatible endpoint.",
+                usage=usage,
+                cost=cost,
+            )
+        return ProviderResult(tool_calls, raw=data, usage=usage, cost=cost)
+
+
 class OpenRouterProvider:
     """OpenRouter provider using OpenAI-compatible Chat Completions."""
 

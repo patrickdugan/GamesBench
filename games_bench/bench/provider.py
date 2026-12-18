@@ -11,6 +11,7 @@ from games_bench.llm import (
     CLIProvider,
     CodexAppServerProvider,
     CodexCLIProvider,
+    OpenAICompatibleProvider,
     OpenAIResponsesProvider,
     OpenRouterProvider,
     run_tool_calling_episode,
@@ -37,9 +38,18 @@ def _build_provider(args: argparse.Namespace) -> Any:
             parallel_tool_calls=parallel_tool_calls,
         )
     if args.provider == "openai":
-        model = args.model or os.environ.get("OPENAI_MODEL", "gpt-4.1-mini")
+        model = model or os.environ.get("OPENAI_MODEL", "gpt-4.1-mini")
         return OpenAIResponsesProvider(
             model=model, parallel_tool_calls=parallel_tool_calls
+        )
+    if args.provider == "openai-compatible":
+        model = args.model or os.environ.get("OPENAI_COMPATIBLE_MODEL", "default")
+        return OpenAICompatibleProvider(
+            model=model,
+            base_url=getattr(args, "base_url", None),
+            api_key=getattr(args, "api_key", None),
+            timeout_s=int(args.timeout_s),
+            parallel_tool_calls=parallel_tool_calls,
         )
     if args.provider == "codex":
         return CodexAppServerProvider(
@@ -80,10 +90,19 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Tool-calling benchmark runner.")
     parser.add_argument(
         "--provider",
-        choices=["openrouter", "openai", "codex", "codex-exec", "cli"],
+        choices=[
+            "openrouter",
+            "openai",
+            "openai-compatible",
+            "codex",
+            "codex-exec",
+            "cli",
+        ],
         required=True,
         help="Which provider to use.",
     )
+    parser.add_argument("--base-url", default=None, help="Base URL for provider=openai-compatible.")
+    parser.add_argument("--api-key", default=None, help="Optional API key for provider=openai-compatible.")
     parser.add_argument("--game", default="hanoi", help="Registered game name.")
     parser.add_argument(
         "--env-kwargs",

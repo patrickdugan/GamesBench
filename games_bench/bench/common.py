@@ -5,7 +5,14 @@ import sys
 from typing import Any
 
 
-PROVIDER_CHOICES = ["openrouter", "openai", "codex", "codex-exec", "cli"]
+PROVIDER_CHOICES = [
+    "openrouter",
+    "openai",
+    "openai-compatible",
+    "codex",
+    "codex-exec",
+    "cli",
+]
 
 
 def add_common_batch_arguments(
@@ -18,7 +25,17 @@ def add_common_batch_arguments(
         choices=PROVIDER_CHOICES,
         help="Which provider to use.",
     )
-    parser.add_argument("--model", help="Model name for OpenAI/OpenRouter/Codex.")
+    parser.add_argument("--model", help="Model name for OpenAI/OpenRouter/Codex/local endpoints.")
+    parser.add_argument(
+        "--base-url",
+        default=None,
+        help="Base URL for provider=openai-compatible (default: OPENAI_COMPATIBLE_BASE_URL or http://127.0.0.1:8000/v1).",
+    )
+    parser.add_argument(
+        "--api-key",
+        default=None,
+        help="Optional API key for provider=openai-compatible (default: OPENAI_COMPATIBLE_API_KEY).",
+    )
     parser.add_argument(
         "--config", help="Path to JSON config (models + optional defaults)."
     )

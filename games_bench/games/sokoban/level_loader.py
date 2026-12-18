@@ -69,6 +69,12 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _sha256_file_lf(path: Path) -> str:
+    raw = path.read_bytes()
+    normalized = raw.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+    return hashlib.sha256(normalized).hexdigest()
+
+
 def _is_safe_relative_file(file_name: str) -> bool:
     path = Path(file_name)
     if path.is_absolute():
@@ -193,7 +199,8 @@ def validate_level_manifest(
         sha256 = item["sha256"]
         if isinstance(sha256, str) and sha256.strip():
             actual_sha = _sha256_file(xsb_path)
-            if sha256 != actual_sha:
+            actual_lf_sha = _sha256_file_lf(xsb_path)
+            if sha256 not in {actual_sha, actual_lf_sha}:
                 errors.append(
                     f"manifest set '{set_name}' sha256 mismatch: expected {sha256}, got {actual_sha}"
                 )

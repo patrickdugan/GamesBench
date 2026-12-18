@@ -11,6 +11,7 @@ from unittest import mock
 from games_bench.llm.providers import (
     CodexAppServerProvider,
     CodexCLIProvider,
+    OpenAICompatibleProvider,
     OpenAIResponsesProvider,
     OpenRouterProvider,
 )
@@ -781,6 +782,150 @@ class TestProviders(unittest.TestCase):
         schema = json.loads(Path(provider._schema_path).read_text())
         self.assertFalse(bool(schema.get("additionalProperties", True)))
         self.assertEqual(schema["properties"]["arguments"]["type"], "string")
+
+    def test_openai_compatible_endpoint_url_normalization(self) -> None:
+        self.assertEqual(
+            OpenAICompatibleProvider(
+                model="local", base_url="http://127.0.0.1:8080"
+            )._endpoint_url(),
+            "http://127.0.0.1:8080/v1/chat/completions",
+        )
+        self.assertEqual(
+            OpenAICompatibleProvider(
+                model="local", base_url="http://127.0.0.1:8080/v1/"
+            )._endpoint_url(),
+            "http://127.0.0.1:8080/v1/chat/completions",
+        )
+        self.assertEqual(
+            OpenAICompatibleProvider(
+                model="local",
+                base_url="http://127.0.0.1:8080/v1/chat/completions",
+            )._endpoint_url(),
+            "http://127.0.0.1:8080/v1/chat/completions",
+        )
+
+    def test_openai_compatible_works_without_openai_sdk_and_handles_tool_fallback(
+        self,
+    ) -> None:
+        import http.server
+        import threading
+
+        seen_payloads: list[dict[str, object]] = []
+        mode = {"reject_tools": False}
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                seen_payloads.append(body)
+                if mode["reject_tools"] and "tools" in body:
+                    self.send_response(400)
+                    self.end_headers()
+                    self.wfile.write(b'{"error":"tools not supported"}')
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                if "tools" in body:
+                    resp = {
+                        "choices": [
+                            {
+                                "message": {
+                                    "role": "assistant",
+                                    "tool_calls": [
+                                        {
+                                            "type": "function",
+                                            "function": {
+                                                "name": "hanoi_move",
+                                                "arguments": '{"from_peg": 0, "to_peg": 2}',
+                                            },
+                                        }
+                                    ],
+                                }
+                            }
+                        ],
+                        "usage": {
+                            "prompt_tokens": 12,
+                            "completion_tokens": 5,
+                            "total_tokens": 17,
+                        },
+                    }
+                else:
+                    resp = {
+                        "choices": [
+                            {
+                                "message": {
+                                    "role": "assistant",
+                                    "content": '{"name": "sokoban_move", "arguments": {"direction": "right"}}',
+                                }
+                            }
+                        ],
+                        "usage": {"total_tokens": 10},
+                    }
+                self.wfile.write(json.dumps(resp).encode("utf-8"))
+
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return None
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            provider = OpenAICompatibleProvider(
+                model="dory-1.0-4b",
+                base_url=f"http://127.0.0.1:{port}/v1",
+                max_retries=0,
+            )
+            with mock.patch("builtins.__import__", side_effect=_import_without_openai):
+                res1 = provider.next_tool_calls(
+                    state_text='{"pegs":[[2,1],[],[]]}',
+                    tool_schemas=[{"name": "hanoi_move", "parameters": {}}],
+                    instructions="Solve Hanoi.",
+                    state_image={
+                        "mime_type": "image/png",
+                        "data_url": "data:image/png;base64,AA==",
+                    },
+                )
+            self.assertIsNone(res1.error)
+            self.assertEqual(len(res1.tool_calls), 1)
+            self.assertEqual(res1.tool_calls[0].name, "hanoi_move")
+            self.assertEqual(res1.tool_calls[0].arguments, {"from_peg": 0, "to_peg": 2})
+            self.assertEqual(res1.usage, {"prompt_tokens": 12, "completion_tokens": 5, "total_tokens": 17})
+
+            # Now simulate local server rejecting `tools` with HTTP 400 -> automatic prompt fallback.
+            mode["reject_tools"] = True
+            res2 = provider.next_tool_calls(
+                state_text="#####\n#@$.#\n#####",
+                tool_schemas=[{"name": "sokoban_move", "parameters": {}}],
+                instructions="Solve Sokoban.",
+            )
+            self.assertIsNone(res2.error)
+            self.assertEqual(len(res2.tool_calls), 1)
+            self.assertEqual(res2.tool_calls[0].name, "sokoban_move")
+            self.assertEqual(res2.tool_calls[0].arguments, {"direction": "right"})
+            self.assertGreaterEqual(len(seen_payloads), 3)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_runner_shared_builds_openai_compatible_provider(self) -> None:
+        import argparse
+        from games_bench.bench.runner_shared import build_provider
+
+        args = argparse.Namespace(
+            provider="openai-compatible",
+            base_url="http://127.0.0.1:8765/v1",
+            api_key="",
+            timeout_s=45,
+            provider_retries=1,
+            provider_backoff=0.25,
+            stream_debug=False,
+        )
+        p = build_provider(args, "local-model")
+        self.assertIsInstance(p, OpenAICompatibleProvider)
+        self.assertEqual(p.model, "local-model")
+        self.assertEqual(p.base_url, "http://127.0.0.1:8765/v1")
 
 
 if __name__ == "__main__":

@@ -169,6 +169,55 @@ class TestSokobanGovernance(unittest.TestCase):
                 msg=f"Expected undeclared-file validation error, got: {errors}",
             )
 
+    def test_accepts_crlf_xsb_matching_lf_manifest_sha256(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            levels_dir = Path(tmp)
+            lf_bytes = b"#####\n#@$.#\n#####\n"
+            crlf_bytes = lf_bytes.replace(b"\n", b"\r\n")
+            xsb_path = levels_dir / "bundle.xsb"
+            xsb_path.write_bytes(crlf_bytes)
+
+            manifest = {
+                "version": 1,
+                "sets": [
+                    {
+                        "set_name": "crlf-set",
+                        "file": "bundle.xsb",
+                        "source_name": "test",
+                        "source_url": "https://example.com/test",
+                        "license": "MIT",
+                        "license_url": "https://opensource.org/licenses/MIT",
+                        "redistribution_allowed": True,
+                        "copyright_notice": "Copyright (c) 2026 Test",
+                        "downloaded_at": "2026-02-07",
+                        "sha256": hashlib.sha256(lf_bytes).hexdigest(),
+                    }
+                ],
+            }
+            (levels_dir / "manifest.json").write_text(json.dumps(manifest, indent=2))
+            metadata = {
+                "version": 1,
+                "levels": {
+                    "crlf-set:1": {
+                        "known_optimal": True,
+                        "optimal_moves": 1,
+                        "optimal_pushes": 1,
+                        "optimal_source": "test",
+                    }
+                },
+            }
+            (levels_dir / "metadata.json").write_text(json.dumps(metadata, indent=2))
+
+            self.assertEqual(validate_level_governance(levels_dir), [])
+
+            # Tampering with a single byte must still be rejected.
+            xsb_path.write_bytes(b"#####\n#@$ #\n#####\n".replace(b"\n", b"\r\n"))
+            errors = validate_level_governance(levels_dir)
+            self.assertTrue(
+                any("sha256 mismatch" in e for e in errors),
+                msg=f"Expected sha256 mismatch after tampering, got: {errors}",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -98,52 +98,67 @@ def _axis_steps(axis: Axis) -> tuple[Position, Position]:
     return ((-1, 0), (1, 0))
 
 
+def _perpendicular_axis(axis: Axis) -> Axis:
+    return "vertical" if axis == "horizontal" else "horizontal"
+
+
 def _is_axis_blocked(
     *,
     box: Position,
     axis: Axis,
     boxes: frozenset[Position],
     walls: frozenset[Position],
+    dead_squares: frozenset[Position],
     width: int,
     height: int,
-    memo: dict[tuple[Position, Axis], bool],
-    visiting: set[tuple[Position, Axis]],
+    visiting: set[Position],
 ) -> bool:
-    key = (box, axis)
-    if key in memo:
-        return memo[key]
-    if key in visiting:
-        # Cyclic same-axis box dependencies are treated as blocked components.
+    """Return True if `box` can never be pushed along `axis`.
+
+    Sound Junghanns-Schaeffer freeze rule:
+    1. A wall/OOB on *either* side prevents pushing along `axis` in both
+       directions (cannot push into a wall and cannot stand inside it).
+    2. Dead squares on *both* sides mean every push along `axis` immediately
+       deadlocks the box.
+    3. An adjacent box on either side blocks `axis` if that neighbor is already
+       in the current dependency cycle (`visiting`, treated as a temporary wall)
+       or is itself blocked along the perpendicular axis (and hence frozen).
+    """
+    side_steps = _axis_steps(axis)
+    neighbors = [(box[0] + dr, box[1] + dc) for dr, dc in side_steps]
+
+    # 1. Wall or OOB on either side blocks the entire axis.
+    for neighbor in neighbors:
+        if _is_wall_or_oob(width=width, height=height, walls=walls, pos=neighbor):
+            return True
+
+    # 2. Both neighbors are dead squares (pushing either direction deadlocks).
+    if dead_squares and all(neighbor in dead_squares for neighbor in neighbors):
         return True
 
-    visiting.add(key)
-    side_steps = _axis_steps(axis)
-    side_blocked: list[bool] = []
-    for dr, dc in side_steps:
-        neighbor = (box[0] + dr, box[1] + dc)
-        if _is_wall_or_oob(width=width, height=height, walls=walls, pos=neighbor):
-            side_blocked.append(True)
-            continue
+    # 3. Adjacent box blocked along the perpendicular axis (or cyclic in visiting).
+    perp = _perpendicular_axis(axis)
+    for neighbor in neighbors:
         if neighbor not in boxes:
-            side_blocked.append(False)
             continue
-        side_blocked.append(
-            _is_axis_blocked(
-                box=neighbor,
-                axis=axis,
-                boxes=boxes,
-                walls=walls,
-                width=width,
-                height=height,
-                memo=memo,
-                visiting=visiting,
-            )
+        if neighbor in visiting:
+            return True
+        visiting.add(neighbor)
+        neighbor_blocked_perp = _is_axis_blocked(
+            box=neighbor,
+            axis=perp,
+            boxes=boxes,
+            walls=walls,
+            dead_squares=dead_squares,
+            width=width,
+            height=height,
+            visiting=visiting,
         )
+        visiting.remove(neighbor)
+        if neighbor_blocked_perp:
+            return True
 
-    visiting.remove(key)
-    result = side_blocked[0] and side_blocked[1]
-    memo[key] = result
-    return result
+    return False
 
 
 def has_freeze_deadlock(
@@ -153,20 +168,28 @@ def has_freeze_deadlock(
     walls: frozenset[Position],
     boxes: frozenset[Position],
     goals: frozenset[Position],
+    dead_squares: frozenset[Position] | None = None,
 ) -> bool:
-    memo: dict[tuple[Position, Axis], bool] = {}
+    resolved_dead = (
+        dead_squares
+        if dead_squares is not None
+        else compute_dead_squares(
+            width=width, height=height, walls=walls, goals=goals
+        )
+    )
     for box in boxes:
         if box in goals:
             continue
+        visiting = {box}
         horizontal = _is_axis_blocked(
             box=box,
             axis="horizontal",
             boxes=boxes,
             walls=walls,
+            dead_squares=resolved_dead,
             width=width,
             height=height,
-            memo=memo,
-            visiting=set(),
+            visiting=visiting,
         )
         if not horizontal:
             continue
@@ -175,10 +198,10 @@ def has_freeze_deadlock(
             axis="vertical",
             boxes=boxes,
             walls=walls,
+            dead_squares=resolved_dead,
             width=width,
             height=height,
-            memo=memo,
-            visiting=set(),
+            visiting=visiting,
         )
         if vertical:
             return True
@@ -215,4 +238,5 @@ def is_deadlocked(
         walls=walls,
         boxes=boxes,
         goals=goals,
+        dead_squares=dead_squares_resolved,
     )

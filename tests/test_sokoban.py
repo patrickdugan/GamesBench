@@ -729,6 +729,134 @@ class TestSokobanDeadlocks(unittest.TestCase):
             )
         )
 
+    def test_freeze_deadlock_detects_2x2_open_box_square(self) -> None:
+        level = _level_from_xsb(
+            """########
+#@     #
+#  $$  #
+#  $$  #
+# .... #
+########
+"""
+        )
+        self.assertTrue(
+            has_freeze_deadlock(
+                width=level.width,
+                height=level.height,
+                walls=level.walls,
+                boxes=level.boxes_start,
+                goals=level.goals,
+            )
+        )
+
+    def test_freeze_deadlock_detects_two_box_wall_freeze(self) -> None:
+        level = _level_from_xsb(
+            """#######
+#  $$ #
+#@    #
+# ..  #
+#######
+"""
+        )
+        self.assertTrue(
+            has_freeze_deadlock(
+                width=level.width,
+                height=level.height,
+                walls=level.walls,
+                boxes=level.boxes_start,
+                goals=level.goals,
+            )
+        )
+
+    def test_freeze_deadlock_detects_wall_box_next_to_goal_box(self) -> None:
+        level = _level_from_xsb(
+            """#######
+#  $* #
+#@ .  #
+#######
+"""
+        )
+        self.assertTrue(
+            has_freeze_deadlock(
+                width=level.width,
+                height=level.height,
+                walls=level.walls,
+                boxes=level.boxes_start,
+                goals=level.goals,
+            )
+        )
+
+    def test_freeze_deadlock_detects_three_box_pinwheel(self) -> None:
+        level = _level_from_xsb(
+            """########
+#@     #
+#   $# #
+#  $$  #
+#  #...#
+########
+"""
+        )
+        self.assertTrue(
+            has_freeze_deadlock(
+                width=level.width,
+                height=level.height,
+                walls=level.walls,
+                boxes=level.boxes_start,
+                goals=level.goals,
+            )
+        )
+
+    def test_freeze_deadlock_allows_movable_adjacent_boxes(self) -> None:
+        level = _level_from_xsb(
+            """########
+#@     #
+#  $$  #
+#  ..  #
+########
+"""
+        )
+        self.assertFalse(
+            has_freeze_deadlock(
+                width=level.width,
+                height=level.height,
+                walls=level.walls,
+                boxes=level.boxes_start,
+                goals=level.goals,
+            )
+        )
+
+    def test_deadlock_detector_has_zero_false_positives_along_procgen_solutions(self) -> None:
+        from games_bench.games.sokoban.procgen import (
+            generate_procedural_level_with_solution,
+        )
+
+        for seed in range(50):
+            n_boxes = 2 + (seed % 3)
+            level, solution = generate_procedural_level_with_solution(
+                width=8,
+                height=8,
+                n_boxes=n_boxes,
+                seed=9000 + seed,
+                scramble_steps=30,
+            )
+            env = SokobanEnv(
+                level,
+                detect_deadlocks=True,
+                terminal_on_deadlock=False,
+                illegal_action_behavior="raise",
+            )
+            self.assertFalse(
+                env.is_deadlocked(),
+                msg=f"False positive deadlock on initial solvable state seed={seed}",
+            )
+            for step_idx, move in enumerate(solution):
+                _st, _rew, _done, info = env.step(move)
+                self.assertFalse(
+                    info["deadlocked"],
+                    msg=f"False positive deadlock at seed={seed} step={step_idx}",
+                )
+            self.assertTrue(env.is_solved())
+
 
 class TestSokobanToolbox(unittest.TestCase):
     def test_toolbox_methods(self) -> None:

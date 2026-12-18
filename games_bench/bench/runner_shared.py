@@ -9,6 +9,7 @@ from games_bench.llm import (
     CLIProvider,
     CodexAppServerProvider,
     CodexCLIProvider,
+    OpenAICompatibleProvider,
     OpenAIResponsesProvider,
     OpenRouterProvider,
 )
@@ -65,6 +66,17 @@ def build_provider(
             max_retries=int(retries),
             retry_backoff_s=float(backoff),
             timeout_s=int(getattr(args, "timeout_s", 300)),
+        )
+    if args.provider == "openai-compatible":
+        model = model or os.environ.get("OPENAI_COMPATIBLE_MODEL", "default")
+        return OpenAICompatibleProvider(
+            model=model,
+            base_url=getattr(args, "base_url", None),
+            api_key=getattr(args, "api_key", None),
+            max_retries=int(retries),
+            retry_backoff_s=float(backoff),
+            timeout_s=int(getattr(args, "timeout_s", 300)),
+            parallel_tool_calls=parallel_tool_calls,
         )
     if args.provider == "codex":
         return CodexAppServerProvider(
